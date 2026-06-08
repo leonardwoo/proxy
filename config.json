@@ -1,0 +1,15 @@
+{
+  "listen": ":8080",
+  "proxy": {
+    "auth": false,
+    "username": "admin",
+    "password": "password"
+  },
+  "socks": {
+    "enable": true,
+    "auth": true,
+    "addr": "127.0.0.1:1080",
+    "username": "socksuser",
+    "password": "sockspass"
+  }
+}
