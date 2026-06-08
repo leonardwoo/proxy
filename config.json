@@ -7,7 +7,7 @@
   },
   "socks": {
     "enable": true,
-    "auth": true,
+    "auth": false,
     "addr": "127.0.0.1:1080",
     "username": "socksuser",
     "password": "sockspass"

@@ -1,11 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,9 +20,10 @@ import (
 
 // Configuration
 const (
-	ConfigFile = "config.json"
-	LogDir     = "logs"  // Folder where logs will be stored
-	LogPrefix  = "proxy" // Filename prefix
+	ConfigFile   = "config.json"
+	ProxyTimeout = 15 * time.Second // Proxy timeout
+	LogDir       = "logs"           // Folder where logs will be stored
+	LogPrefix    = "proxy"          // Filename prefix
 )
 
 var (
@@ -127,6 +128,7 @@ func loadConfig() {
 	socksAddr = socks.SocksAddr
 	socksUser = socks.SocksUser
 	socksPass = socks.SocksPass
+
 }
 
 func main() {
@@ -159,13 +161,13 @@ func main() {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second, // Dial timeout
+			Timeout:   ProxyTimeout,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		IdleConnTimeout:       90 * time.Second, // Max time between keep-alive requests
+		TLSHandshakeTimeout:   10 * time.Second, // Max time TLS handshake
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
@@ -208,7 +210,7 @@ func (p *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 6. Route: Proxy vs Non-Proxy requests
 	// A request is a proxy request if the URL is absolute (HTTP) or the method is CONNECT (HTTPS)
-	isProxyRequest := r.URL.IsAbs() || r.Method == http.MethodConnect
+	isProxyRequest := r.URL.IsAbs() || (r.Method == http.MethodConnect)
 
 	if !isProxyRequest {
 		p.serveSimpleWebpage(w, r)
@@ -219,6 +221,8 @@ func (p *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// 7. Proxy Authentication Check
 		if !p.checkAuth(r, proxyUsername, proxyPassword) {
 			w.Header().Set("Proxy-Authenticate", `Basic realm="Proxy"`)
+			w.Header().Set("Connection", "keep-alive")
+			w.Header().Set("Proxy-Connection", "keep-alive")
 			http.Error(w, "407 Proxy Authentication Required", http.StatusProxyAuthRequired)
 			return
 		}
@@ -227,8 +231,7 @@ func (p *ProxyServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
 		p.handleHTTPSProxy(w, r)
 	} else {
-		// p.handleHTTPProxy(w, r)
-		p.serveSimpleWebpage(w, r)
+		p.handleHTTPProxy(w, r)
 	}
 }
 
@@ -283,94 +286,42 @@ func (p *ProxyServer) serveSimpleWebpage(w http.ResponseWriter, r *http.Request)
 		p.logger.Error("Not found index.htm or index.html file.")
 		http.Error(w, "404 Not Found", http.StatusNotFound)
 	}
-
-	// w.Write([]byte(`
-	//       <!DOCTYPE html>
-	//       <html>
-	//       <head>
-	//           <meta charset="utf-8" />
-	//           <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
-	//           <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
-	//           <title>Proxy Server Running</title>
-
-	//           <style>
-	//               body { font-family: -apple-system, sans-serif; background: #f4f6f9; color: #333; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
-	//               .card { background: white; padding: 2rem; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.05); text-align: center; max-width: 400px; }
-	//               h1 { color: #2c3e50; margin-top: 0; }
-	//               .status { inline-size: fit-content; margin: 1rem auto; padding: 0.5rem 1rem; background: #e8f5e9; color: #2e7d32; border-radius: 20px; font-weight: bold; font-size: 0.9rem; }
-	//               p { color: #666; line-height: 1.5; }
-	//           </style>
-	//       </head>
-	//       <body style="font-family: sans-serif; text-align: center; padding: 50px;">
-	//           <h1>Go Proxy Server</h1>
-	//           <div class="status">● Online</div>
-	//           <p>The proxy server is operational.</p>
-	//           <p>Configure your browser or client to use this server's address and port as an HTTP/HTTPS proxy.</p>
-	//       </body>
-	//       </html>
-	//   `))
 }
 
-// func (p *ProxyServer) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
-//     // Create a new request to send to the destination
-//     r.RequestURI = ""
-//     p.removeHopByHopHeaders(r.Header)
-
-//     // Execute request
-//     resp, err := p.client.Do(r)
-//     if err != nil {
-//         http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
-//         p.logger.Error("HTTP proxy error", slog.String("error", err.Error()))
-//         return
-//     }
-//     defer resp.Body.Close()
-
-//     p.removeHopByHopHeaders(resp.Header)
-
-//     // Copy headers, status code, and body to the client
-//     for k, vv := range resp.Header {
-//         for _, v := range vv {
-//             w.Header().Add(k, v)
-//         }
-//     }
-//     w.WriteHeader(resp.StatusCode)
-//     io.Copy(w, resp.Body)
-// }
-
+// handleHTTPSProxy processes normal, encrypted HTTP traffic passing through the proxy
 func (p *ProxyServer) handleHTTPSProxy(w http.ResponseWriter, r *http.Request) {
 	var destConn net.Conn
 	var err error
 
-	auth := &proxy.Auth{
-		User:     socksUser,
-		Password: socksPass,
-	}
-
 	if socksEnable {
 
-		if !socksAuth {
-			auth = nil
+		var auth *proxy.Auth
+		if socksAuth {
+			auth = &proxy.Auth{
+				User:     socksUser,
+				Password: socksPass,
+			}
 		}
 
 		// Connect to the target destination host via SOCKS5
 		dialer, err := proxy.SOCKS5("tcp", socksAddr, auth, proxy.Direct)
 		if err != nil {
 			http.Error(w, "Failed to configure upstream proxy", http.StatusInternalServerError)
-			log.Printf("SOCKS5 config error: %v", err)
+			p.logger.Error("SOCKS5 config error: %v", err)
 			return
 		}
 
-		// Connect to the target destination host via SOCKS5 with timeout
-		destConn, err = dialer.DialTimeout("tcp", r.Host, 15*time.Second)
+		// Connect to the target destination host via SOCKS5
+		destConn, err = dialer.Dial("tcp", r.Host)
 		if err != nil {
 			http.Error(w, "Failed to connect to destination", http.StatusBadGateway)
-			p.logger.Error("SOCKS5 dial error to " + fmt.Sprintf("%s: %v", r.Host, err))
+			p.logger.Error("SOCKS5 dial error to %s", r.Host, slog.String("error", err.Error()))
 			return
 		}
 
 	} else {
-		// Dial destination with timeout
-		destConn, err = net.DialTimeout("tcp", r.Host, 15*time.Second)
+		// Dial destination
+		destConn, err = net.Dial("tcp", r.Host)
 		if err != nil {
 			http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
 			p.logger.Error("HTTPS connect error", slog.String("error", err.Error()))
@@ -380,8 +331,6 @@ func (p *ProxyServer) handleHTTPSProxy(w http.ResponseWriter, r *http.Request) {
 
 	defer destConn.Close()
 
-	w.WriteHeader(http.StatusOK)
-
 	// Hijack the client connection
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -390,13 +339,19 @@ func (p *ProxyServer) handleHTTPSProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	clientConn, _, err := hijacker.Hijack()
 	if err != nil {
+		p.logger.Error("Hijacking error", slog.String("error", err.Error()))
 		http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
 		return
 	}
 	defer clientConn.Close()
 
-	// Inform the client that the tunnel is successfully established
-	clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	w.WriteHeader(http.StatusOK)
+	// NOW write the raw connection success bytes directly to the hijacked connection socket
+	_, err = clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+	if err != nil {
+		p.logger.Error("Failed to write proxy handshake", slog.String("error", err.Error()))
+		return
+	}
 
 	// Pipe connections bi-directionally
 	errChan := make(chan error, 2)
@@ -405,6 +360,82 @@ func (p *ProxyServer) handleHTTPSProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Wait for one side to close or error out
 	<-errChan
+}
+
+// handleHTTPProxy processes normal, unencrypted HTTP traffic passing through the proxy
+func (p *ProxyServer) handleHTTPProxy(w http.ResponseWriter, r *http.Request) {
+	// Outbound request URL must be parsed from the absolute URL coming from the client
+	outReq, err := http.NewRequest(r.Method, r.URL.String(), r.Body)
+	if err != nil {
+		http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+		p.logger.Error("Failed to create outbound request", slog.String("error", err.Error()))
+		return
+	}
+
+	// Copy original request headers to outbound request
+	for k, vv := range r.Header {
+		for _, v := range vv {
+			outReq.Header.Add(k, v)
+		}
+	}
+
+	// Remove proxy-specific Hop-by-Hop headers before forwarding
+	p.removeHopByHopHeaders(outReq.Header)
+
+	// Dynamically modify transport dialer if SOCKS5 is enabled
+	if socksEnable {
+		var auth *proxy.Auth
+
+		if socksAuth {
+			auth = &proxy.Auth{
+				User:     socksUser,
+				Password: socksPass,
+			}
+		}
+
+		dialer, err := proxy.SOCKS5("tcp", socksAddr, auth, proxy.Direct)
+		if err != nil {
+			http.Error(w, "500 Internal Server Error", http.StatusInternalServerError)
+			p.logger.Error("SOCKS5 configuration error", slog.String("error", err.Error()))
+			return
+		}
+
+		// Inject SOCKS5 dialer exclusively into this request path
+		if transport, ok := p.client.Transport.(*http.Transport); ok {
+			// Cloning/Overriding Dial for this specific scenario
+			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return dialer.Dial(network, addr)
+			}
+		}
+	} else {
+		// Restore default direct network dialer if SOCKS5 is disabled
+		if transport, ok := p.client.Transport.(*http.Transport); ok {
+			transport.DialContext = (&net.Dialer{
+				Timeout:   ProxyTimeout,
+				KeepAlive: 30 * time.Second,
+			}).DialContext
+		}
+	}
+
+	// Execute the HTTP request out to the web
+	resp, err := p.client.Do(outReq)
+	if err != nil {
+		http.Error(w, "502 Bad Gateway", http.StatusBadGateway)
+		p.logger.Error("HTTP request forwarding failed", slog.String("error", err.Error()))
+		return
+	}
+	defer resp.Body.Close()
+
+	// Copy response headers back to client
+	for k, vv := range resp.Header {
+		for _, v := range vv {
+			w.Header().Add(k, v)
+		}
+	}
+	p.removeHopByHopHeaders(w.Header())
+
+	w.WriteHeader(resp.StatusCode)
+	io.Copy(w, resp.Body)
 }
 
 func (p *ProxyServer) transfer(destination io.WriteCloser, source io.ReadCloser, errChan chan error) {
